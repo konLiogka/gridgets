@@ -13,6 +13,7 @@ import {
     buildGifSettings,
     buildImageSettings,
     buildAudioVizSettings,
+    buildClipboardSettings,
 } from './widgetSettings.js';
 
 export function buildWidgetEditPanel(parentWindow, widget, settings, onSavedCallback) {
@@ -67,6 +68,9 @@ export function buildWidgetEditPanel(parentWindow, widget, settings, onSavedCall
             break;
         case 'audioviz':
             rowIdx = buildAudioVizSettings(grid, rowIdx, widget, saveHandlers);
+            break;
+        case 'clipboard':
+            rowIdx = buildClipboardSettings(grid, rowIdx, widget, saveHandlers);
             break;
     }
 

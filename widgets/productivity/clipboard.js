@@ -1,5 +1,7 @@
 import St from 'gi://St';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
 import Clutter from 'gi://Clutter';
 import Pango from 'gi://Pango';
 import { getGridgetsDataDir, loadJsonFromFileAsync, resolveExplicitFontFamily, resolveWidgetForegroundColor, resolveWidgetSurfaces, resolveChildCornerRadius, resolveAccentColor, cssColorToRgba, DEFAULT_CHILD_CORNER_RADIUS_PX, saveJsonToFile, resolveWidgetCornerRadius, GRID_GAP_PX } from '../../utils/widgetUtils.js';
@@ -8,14 +10,22 @@ import { relativeTimeFromIso } from '../../utils/feedText.js';
 import {
     createWidgetContainer,
     registerWidgetCleanup,
-    connectTimerCleanup,
+    attachResponsiveScaler,    
     startPollingTimer,
-    attachResponsiveScaler
+    connectTimerCleanup,
 } from '../../shell/widgetUIUtils.js';
 import { isActorDestroyed } from '../../utils/actorLifecycle.js';
 
-const TICK_INTERVAL_MS = 1000;
 const MAX_HISTORY_LENGTH = 25;
+const PREVIEW_CHARS = 200;
+const TEXT_MIME_TYPES = ['text/plain;charset=utf-8', 'UTF8_STRING', 'text/plain', 'STRING'];
+const IMAGE_MIME_TYPES = Object.freeze({
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/webp': 'webp',
+    'image/gif': 'gif',
+    'image/bmp': 'bmp',
+});
 
 const BASE_TITLE_FONT_SIZE = TYPOGRAPHY_SIZE.metadata;
 const BASE_ITEM_FONT_SIZE = TYPOGRAPHY_SIZE.compact;
@@ -70,6 +80,7 @@ const ITEM_TYPE_META = Object.freeze({
     text: { label: 'Text', glyph: 'Aa' },
     number: { label: 'Number', glyph: '#' },
     link: { label: 'Link', glyph: '↗' },
+    image: { label: 'Image', glyph: '' },
 });
 
 // One tint per content kind so a glance tells text from a number from a link. Text keeps
@@ -109,6 +120,10 @@ export function createClipboardNode(config, width, height, xPosition, yPosition)
     const { card, highlight } = resolveWidgetSurfaces(config);
     const accentHex = resolveAccentColor(config);
     const container = createWidgetContainer(config, width, height, xPosition, yPosition);
+    const maxHistory = config.maxHistory || MAX_HISTORY_LENGTH;
+    const maxTextBytes = (config.maxTextKb || 100) * 1024;
+    const maxImageBytes = (config.maxImageMb || 10) * 1024 * 1024;
+    const saveImages = config.saveImages !== false;
 
     // `config.width`/`height` are this widget's grid span, so its cell pitch gives the
     // middle-tier scale to hold; the ratio keeps that density when the grid reflows.
@@ -225,24 +240,127 @@ export function createClipboardNode(config, width, height, xPosition, yPosition)
         baseDir,
         `clipboard-${config.id}.json`
     ]);
+    const imageDir = GLib.build_filenamev([baseDir, `images-${config.id}`]);
+    GLib.mkdir_with_parents(imageDir, 0o700);
+    const imageFile = (entry) => Gio.File.new_for_path(GLib.build_filenamev([imageDir, entry.file]));
 
     const state = {
         clipboardHistory: [],
-        timerId: null,
+        loaded: false,
     };
 
+    const systemClipboard = St.Clipboard.get_default();
+    const saveHistory = () => saveJsonToFile(clipboardFilePath, { history: state.clipboardHistory });
+    // Images are matched by checksum, text by its content.
+    const entryKey = (entry) => entry.type === 'image' ? `image:${entry.hash}` : `text:${entry.text}`;
+
     /** Old files stored bare strings; give each one a timestamp so it still renders. */
-    const normalizeEntry = (entry) => {
-        if (typeof entry === 'string')
-            return { text: entry, timestamp: Date.now(), pinned: false };
-        if (entry && typeof entry.text === 'string') {
+    const normalizeEntry = (saved) => {
+        const entry = typeof saved === 'string' ? { text: saved } : saved;
+        if (!entry)
+            return null;
+        const common = {
+            timestamp: Number.isFinite(entry.timestamp) ? entry.timestamp : Date.now(),
+            pinned: entry.pinned === true,
+        };
+        if (entry.type === 'image' && entry.file && entry.hash) {
             return {
-                text: entry.text,
-                timestamp: Number.isFinite(entry.timestamp) ? entry.timestamp : Date.now(),
-                pinned: entry.pinned === true,
+                type: 'image', file: entry.file, hash: entry.hash,
+                mime: entry.mime, size: entry.size, text: '', ...common,
             };
         }
-        return null;
+        if (typeof entry.text !== 'string')
+            return null;
+        if (entry.text.length > maxTextBytes && !common.pinned)
+            return null;
+        return { text: entry.text, ...common };
+    };
+
+    const trimHistory = () => {
+        const history = state.clipboardHistory;
+        while (history.length > maxHistory) {
+            const staleIndex = history.findLastIndex(item => !item.pinned);
+            if (staleIndex < 0)
+                break;
+            const [stale] = history.splice(staleIndex, 1);
+            if (stale.type === 'image') {
+                imageFile(stale).delete_async(GLib.PRIORITY_DEFAULT, null, (file, result) => {
+                    try {
+                        file.delete_finish(result);
+                    } catch (error) {
+                        console.warn(`Clipboard: could not delete image: ${error.message}`);
+                    }
+                });
+            }
+        }
+    };
+
+    const addEntry = (newEntry) => {
+        const history = state.clipboardHistory;
+        const key = entryKey(newEntry);
+        if (history.length > 0 && entryKey(history[0]) === key)
+            return;
+
+        const index = history.findIndex(item => entryKey(item) === key);
+        let entry = newEntry;
+        if (index > -1) {
+            [entry] = history.splice(index, 1);
+            entry.timestamp = newEntry.timestamp;
+        }
+        history.unshift(entry);
+
+        trimHistory();
+        saveHistory();
+        renderClipboardItems();
+    };
+    
+    const storeImage = (bytes, mime) => {
+        const hash = GLib.compute_checksum_for_bytes(GLib.ChecksumType.SHA256, bytes);
+        if (state.clipboardHistory[0]?.hash === hash) return;
+        const entry = {
+            type: 'image',
+            file: `${hash}.${IMAGE_MIME_TYPES[mime]}`,
+            hash,
+            mime,
+            size: bytes.get_size(),
+            text: '',
+            timestamp: Date.now(),
+            pinned: false,
+        };
+        imageFile(entry).replace_contents_bytes_async(
+            bytes, null, false, Gio.FileCreateFlags.PRIVATE, null, (file, result) => {
+                try {
+                    file.replace_contents_finish(result);
+                } catch (error) {
+                    console.warn(`Clipboard: could not save image: ${error.message}`);
+                    return;
+                }
+                if (!isActorDestroyed(container))
+                    addEntry(entry);
+            });
+    };
+
+    const captureClipboard = () => {
+        if (isActorDestroyed(container) || !state.loaded) return;
+        const available = systemClipboard.get_mimetypes(St.ClipboardType.CLIPBOARD);
+        const textMime = TEXT_MIME_TYPES.find(mime => available.includes(mime));
+        const mimeType = textMime
+            || (saveImages ? Object.keys(IMAGE_MIME_TYPES).find(mime => available.includes(mime)) : null);
+        if (!mimeType) return;
+
+        systemClipboard.get_content(St.ClipboardType.CLIPBOARD, mimeType, (_clipboard, bytes) => {
+            if (isActorDestroyed(container) || !bytes) return;
+            const size = bytes.get_size();
+            if (size === 0 || size > (textMime ? maxTextBytes : maxImageBytes)) return;
+
+            if (!textMime) {
+                storeImage(bytes, mimeType);
+                return;
+            }
+            const text = new TextDecoder().decode(bytes.get_data());
+            if (text.trim() !== '')
+                addEntry({ text, timestamp: Date.now(), pinned: false });
+        });
     };
 
     loadJsonFromFileAsync(clipboardFilePath, (savedData, loadError) => {
@@ -250,21 +368,40 @@ export function createClipboardNode(config, width, height, xPosition, yPosition)
         if (savedData && Array.isArray(savedData.history)) {
             state.clipboardHistory = savedData.history.map(normalizeEntry).filter(Boolean);
             renderClipboardItems();
-        } else if (!loadError) {
-            saveJsonToFile(clipboardFilePath, { history: state.clipboardHistory });
         }
+        if (!loadError) {
+            trimHistory();
+            saveHistory();
+            renderClipboardItems();
+        }
+
+        state.loaded = true;
+        captureClipboard();
     });
 
-    const systemClipboard = St.Clipboard.get_default();
+    const copyEntry = (entry) => {
+        if (entry.type !== 'image') {
+            systemClipboard.set_text(St.ClipboardType.CLIPBOARD, entry.text);
+            return;
+        }
+        imageFile(entry).load_contents_async(null, (file, result) => {
+            try {
+                const [, contents] = file.load_contents_finish(result);
+                systemClipboard.set_content(St.ClipboardType.CLIPBOARD, entry.mime, GLib.Bytes.new(contents));
+            } catch (error) {
+                console.warn(`Clipboard: could not read image: ${error.message}`);
+            }
+        });
+    };
 
     const togglePin = (entry) => {
         entry.pinned = entry.pinned !== true;
-        saveJsonToFile(clipboardFilePath, { history: state.clipboardHistory });
+        saveHistory();
         renderClipboardItems();
     };
 
     // Copying an entry reuses it rather than pushing a second one: it moves to the front
-    // with a fresh timestamp, and the poll then sees it as already latest.
+    // with a fresh timestamp, and the clipboard listener then sees it as already latest.
     const promoteEntry = (entry) => {
         entry.timestamp = Date.now();
         const index = state.clipboardHistory.indexOf(entry);
@@ -272,13 +409,13 @@ export function createClipboardNode(config, width, height, xPosition, yPosition)
             state.clipboardHistory.splice(index, 1);
             state.clipboardHistory.unshift(entry);
         }
-        saveJsonToFile(clipboardFilePath, { history: state.clipboardHistory });
+        saveHistory();
         renderClipboardItems();
     };
 
     const buildItemRow = (entry, itemRadius) => {
         const { px } = createWidgetMetrics(currentScale);
-        const typeId = classifyClipboardText(entry.text);
+        const typeId = entry.type === 'image' ? 'image' : classifyClipboardText(entry.text);
         const meta = ITEM_TYPE_META[typeId];
         const badgeColor = ITEM_TYPE_COLORS[typeId] || accentHex;
 
@@ -313,24 +450,33 @@ export function createClipboardNode(config, width, height, xPosition, yPosition)
         });
 
         const badgeSize = px(BADGE_SIZE_PX);
-        const badge = new St.BoxLayout({
-            orientation: Clutter.Orientation.HORIZONTAL,
-            y_align: Clutter.ActorAlign.CENTER,
-            style: `background-color: ${cssColorToRgba(badgeColor, BADGE_TINT_ALPHA)};`
-                + `border-radius: ${px(BADGE_RADIUS_PX)}px;`
-                + `width: ${badgeSize}px; height: ${badgeSize}px;`,
-        });
-        const badgeGlyph = new St.Label({
-            text: meta.glyph,
-            style: `${fontCss}color: ${badgeColor};`
-                + `font-size: ${px(BASE_BADGE_FONT_SIZE)}px;`
-                + `font-weight: ${TYPOGRAPHY_WEIGHT.bold};`,
-            x_expand: true,
-            x_align: Clutter.ActorAlign.CENTER,
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        badge.add_child(badgeGlyph);
-        row.add_child(badge);
+        if (typeId === 'image') {
+            // St loads and scales the thumbnail from the saved file.
+            row.add_child(new St.Icon({
+                gicon: Gio.FileIcon.new(imageFile(entry)),
+                icon_size: badgeSize,
+                y_align: Clutter.ActorAlign.CENTER,
+            }));
+        } else {
+            const badge = new St.BoxLayout({
+                orientation: Clutter.Orientation.HORIZONTAL,
+                y_align: Clutter.ActorAlign.CENTER,
+                style: `background-color: ${cssColorToRgba(badgeColor, BADGE_TINT_ALPHA)};`
+                    + `border-radius: ${px(BADGE_RADIUS_PX)}px;`
+                    + `width: ${badgeSize}px; height: ${badgeSize}px;`,
+            });
+            const badgeGlyph = new St.Label({
+                text: meta.glyph,
+                style: `${fontCss}color: ${badgeColor};`
+                    + `font-size: ${px(BASE_BADGE_FONT_SIZE)}px;`
+                    + `font-weight: ${TYPOGRAPHY_WEIGHT.bold};`,
+                x_expand: true,
+                x_align: Clutter.ActorAlign.CENTER,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            badge.add_child(badgeGlyph);
+            row.add_child(badge);
+        }
 
         const textColumn = new St.BoxLayout({
             orientation: Clutter.Orientation.VERTICAL,
@@ -339,7 +485,10 @@ export function createClipboardNode(config, width, height, xPosition, yPosition)
         });
 
         const titleLabel = new St.Label({
-            text: entry.text.replace(/\n/g, ' '),
+            // Only lay out a short preview; the full text stays in the entry.
+            text: typeId === 'image'
+                ? `Image (${GLib.format_size(entry.size || 0)})`
+                : entry.text.slice(0, PREVIEW_CHARS).replace(/\s+/g, ' '),
             style: `${fontCss}color: ${textColor}; font-size: ${px(BASE_ITEM_FONT_SIZE)}px;`,
             x_expand: true,
         });
@@ -397,7 +546,7 @@ export function createClipboardNode(config, width, height, xPosition, yPosition)
         row.add_child(pinButton);
 
         rowButton.connect('clicked', () => {
-            systemClipboard.set_text(St.ClipboardType.CLIPBOARD, entry.text);
+            copyEntry(entry);
             // Deferred: rebuilding the list destroys this row mid-event.
             GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
                 if (!isActorDestroyed(container))
@@ -439,7 +588,8 @@ export function createClipboardNode(config, width, height, xPosition, yPosition)
             return;
         }
 
-        const matchesSearch = (entry) => !searchQuery || entry.text.toLowerCase().includes(searchQuery);
+        const matchesSearch = (entry) => !searchQuery
+            || (entry.type === 'image' ? 'image' : entry.text.toLowerCase()).includes(searchQuery);
         const pinnedEntries = state.clipboardHistory.filter(entry => entry.pinned && matchesSearch(entry));
         const recentEntries = state.clipboardHistory.filter(entry => !entry.pinned && matchesSearch(entry));
 
@@ -465,38 +615,18 @@ export function createClipboardNode(config, width, height, xPosition, yPosition)
         }
     };
 
-    const pollSystemClipboard = () => {
-        if (isActorDestroyed(container)) return;
-        systemClipboard.get_text(St.ClipboardType.CLIPBOARD, (_clipboard, newClipboardText) => {
-            if (isActorDestroyed(container) || !newClipboardText || newClipboardText.trim() === '') return;
-
-            const isAlreadyLatest = state.clipboardHistory.length > 0
-                && state.clipboardHistory[0].text === newClipboardText;
-
-            if (!isAlreadyLatest) {
-                const existingIndex = state.clipboardHistory.findIndex(entry => entry.text === newClipboardText);
-                const wasPinned = existingIndex > -1 && state.clipboardHistory[existingIndex].pinned === true;
-                if (existingIndex > -1)
-                    state.clipboardHistory.splice(existingIndex, 1);
-
-                state.clipboardHistory.unshift({ text: newClipboardText, timestamp: Date.now(), pinned: wasPinned });
-                if (state.clipboardHistory.length > MAX_HISTORY_LENGTH) {
-                    // Drop the oldest entry the user has not pinned, so trimming never
-                    // discards a kept item.
-                    const staleIndex = state.clipboardHistory.findLastIndex(entry => !entry.pinned);
-                    if (staleIndex > -1)
-                        state.clipboardHistory.splice(staleIndex, 1);
-                }
-
-                saveJsonToFile(clipboardFilePath, { history: state.clipboardHistory });
-                renderClipboardItems();
-            }
-        });
-    };
-
     renderClipboardItems();
-    startPollingTimer(pollSystemClipboard, TICK_INTERVAL_MS, state);
-    connectTimerCleanup(container, state);
+    if (config.clipboardBackend === 'polling') {
+        startPollingTimer(captureClipboard, 1000, state);
+        connectTimerCleanup(container, state);
+    } else {
+        const selection = global.display.get_selection();
+        const ownerChangedId = selection.connect('owner-changed', (_selection, selectionType) => {
+            if (selectionType === Meta.SelectionType.SELECTION_CLIPBOARD)
+                captureClipboard();
+        });
+        registerWidgetCleanup(container, () => selection.disconnect(ownerChangedId));
+    }
 
     function applyScale(scale) {
         currentScale = scale;

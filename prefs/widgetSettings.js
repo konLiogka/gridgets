@@ -558,7 +558,9 @@ export function buildAudioVizSettings(grid, rowIdx, widget, saveHandlers) {
     const styleCombo = new Gtk.ComboBoxText();
     styleCombo.append('auto', 'Auto (by size)');
     styleCombo.append('bars', 'Bars');
+    styleCombo.append('mirror', 'Mirror');
     styleCombo.append('wave', 'Wave');
+    styleCombo.append('peaks', 'Peaks');
     styleCombo.set_active_id(widget.vizStyle || 'auto');
     grid.attach(styleLabel, 0, rowIdx, 1, 1);
     grid.attach(styleCombo, 1, rowIdx, 1, 1);
@@ -575,3 +577,44 @@ export function buildAudioVizSettings(grid, rowIdx, widget, saveHandlers) {
 
     return rowIdx;
 }
+
+export function buildClipboardSettings(grid, rowIdx, widget, saveHandlers) {
+    const addRow = (text, control) => {
+        grid.attach(new Gtk.Label({ label: text, xalign: 0, hexpand: true }), 0, rowIdx, 1, 1);
+        control.set_valign(Gtk.Align.CENTER);
+        control.set_halign(Gtk.Align.END);
+        grid.attach(control, 1, rowIdx, 1, 1);
+        rowIdx++;
+        return control;
+    };
+    const addSpin = (text, min, max, step, value) => {
+        const spin = addRow(text, Gtk.SpinButton.new_with_range(min, max, step));
+        spin.set_value(value);
+        return spin;
+    };
+
+    const backends = ['events', 'polling'];
+    const backend = addRow('Capture Backend:', new Gtk.DropDown({
+        model: Gtk.StringList.new(['Events (recommended)', 'Polling (fallback)']),
+    }));
+    backend.set_selected(Math.max(0, backends.indexOf(widget.clipboardBackend)));
+
+    const history = addSpin('Max History Items:', 5, 100, 5, widget.maxHistory || 25);
+    const textKb = addSpin('Max Text Size (KB):', 10, 500, 10, widget.maxTextKb || 100);
+    const images = addRow('Save Images:', new Gtk.Switch({ active: widget.saveImages !== false }));
+    const imageMb = addSpin('Max Image Size (MB):', 1, 50, 1, widget.maxImageMb || 10);
+
+    imageMb.set_sensitive(images.get_active());
+    images.connect('notify::active', () => imageMb.set_sensitive(images.get_active()));
+
+    saveHandlers.push((target) => {
+        target.clipboardBackend = backends[backend.get_selected()];
+        target.maxHistory = history.get_value_as_int();
+        target.maxTextKb = textKb.get_value_as_int();
+        target.saveImages = images.get_active();
+        target.maxImageMb = imageMb.get_value_as_int();
+    });
+
+    return rowIdx;
+}
+
