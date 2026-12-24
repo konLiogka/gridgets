@@ -23,6 +23,10 @@ const IDLE_SETTLED = 0.004;
 const IDLE_POLL_MS = 250;
 const ONCE_TIMEOUT_MS = 400;
 
+const ATTACK_TAU_MS = 45;
+const DECAY_TAU_MS = 280;
+const HYSTERESIS = 0.2;
+
 const MAX_BARS = 128;
 const MAX_ROWS = 64;
 const MAX_FPS = 60;
@@ -200,9 +204,16 @@ function main() {
     const heightMax = style === 'mirror' ? Math.ceil(rows / 2) : rows;
     const heightScale = heightMax;
 
-    function render(levels, sep) {
-        for (let i = 0; i < bars; i++)
-            heights[i] = Math.min(Math.max(roundHalfEven(levels[i] * heightScale), 0), heightMax);
+    function render(levels, sep, sticky = false) {
+        for (let i = 0; i < bars; i++) {
+            const target = levels[i] * heightScale;
+            let h = sticky ? heights[i] : roundHalfEven(target);
+            if (sticky) {
+                while (h < heightMax && target > h + 0.5 + HYSTERESIS) h++;
+                while (h > 0 && target < h - 0.5 - HYSTERESIS) h--;
+            }
+            heights[i] = Math.min(Math.max(h, 0), heightMax);
+        }
         const lines = new Array(rows);
         for (let r = rows, n = 0; r > 0; r--, n++) {
             let line = cellFor(heights[0], r);
@@ -246,12 +257,15 @@ function main() {
     let timer = null;
     let lastOut = '';
     let finished = false;
+    let lastTick = performance.now();
     const parentPid = process.ppid;
 
     function tick() {
         timer = null;
         if (process.ppid !== parentPid) process.exit(0);
         const t0 = performance.now();
+        const dt = Math.min(100, Math.max(1, t0 - lastTick));  
+        lastTick = t0;
 
         if (!cleared && t0 - lastData > STALE_MS) { ring.fill(0); cleared = true; }
 
@@ -275,11 +289,15 @@ function main() {
             settled = maxDiff < IDLE_SETTLED;
         } else {
             computeLevels(lv);
-            for (let i = 0; i < bars; i++)
-                smooth[i] = lv[i] > smooth[i] ? lv[i] : smooth[i] * 0.8 + lv[i] * 0.2;
+            const aUp = 1 - Math.exp(-dt / ATTACK_TAU_MS);
+            const aDown = 1 - Math.exp(-dt / DECAY_TAU_MS);
+            for (let i = 0; i < bars; i++) {
+                const d = lv[i] - smooth[i];
+                smooth[i] += d * (d > 0 ? aUp : aDown);
+            }
         }
 
-        const out = render(smooth, '|');
+        const out = render(smooth, '|', true);
         if (out !== lastOut && !process.stdout.writableNeedDrain) {
             lastOut = out;
             process.stdout.write(out + '\n');
